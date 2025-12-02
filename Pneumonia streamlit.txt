@@ -1,0 +1,250 @@
+
+"""
+Pneumonia X-Ray Classification App
+Minimal Streamlit application for classifying chest X-rays
+"""
+
+import streamlit as st
+from PIL import Image
+import numpy as np
+from io import BytesIO
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from snowflake.snowpark.context import get_active_session
+
+# ===== Page Configuration =====
+st.set_page_config(
+    page_title="Pneumonia Classifier",
+    page_icon="🫁",
+    layout="centered",
+    initial_sidebar_state="collapsed"
+)
+
+# ===== Minimal CSS =====
+st.markdown("""
+<style>
+    * {
+        margin: 0;
+        padding: 0;
+    }
+    
+    body {
+        background-color: #ffffff;
+        color: #1a1a1a;
+    }
+    
+    .main {
+        background-color: #ffffff;
+        padding: 2rem 1rem;
+    }
+    
+    .stButton > button {
+        background-color: #000000;
+        color: white;
+        border: none;
+        padding: 0.6rem 1.5rem;
+        border-radius: 6px;
+        font-weight: 500;
+        transition: all 0.2s;
+        width: 100%;
+    }
+    
+    .stButton > button:hover {
+        background-color: #333333;
+    }
+    
+    .stTextInput > div > div > input {
+        border-radius: 6px;
+        border: 1px solid #e0e0e0;
+        padding: 10px;
+        font-size: 0.95rem;
+    }
+    
+    .stTextInput > div > div > input:focus {
+        border-color: #000000;
+        box-shadow: none;
+    }
+    
+    .stMetric {
+        background-color: transparent;
+        padding: 1rem 0;
+        border-bottom: 1px solid #e0e0e0;
+    }
+    
+    .stImage {
+        border-radius: 8px;
+        border: 1px solid #e0e0e0;
+    }
+    
+    h1 {
+        font-size: 2rem;
+        font-weight: 600;
+        margin-bottom: 0.5rem;
+        text-align: center;
+    }
+    
+    h2 {
+        font-size: 1.2rem;
+        font-weight: 500;
+        margin-bottom: 1rem;
+        margin-top: 1.5rem;
+    }
+    
+    .subtitle {
+        text-align: center;
+        color: #666666;
+        font-size: 0.95rem;
+        margin-bottom: 2rem;
+    }
+    
+    .result-section {
+        margin-top: 2rem;
+    }
+    
+    .prediction-text {
+        font-size: 1.1rem;
+        font-weight: 500;
+        margin-bottom: 1rem;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+# ===== Configuration =====
+STAGE_NAME = "@PNEUMONIA_IMAGE"
+MODEL_STAGE = "@PNEUMONIA_MODELS"
+MODEL_FILE = "simple_pneumonia_cnn.pt"
+IMG_SIZE = 128
+LABEL_MAP = {0: "NORMAL", 1: "PNEUMONIA"}
+
+# ===== CNN Model Definition =====
+class SimplePneumoniaCNN(nn.Module):
+    def __init__(self):
+        super(SimplePneumoniaCNN, self).__init__()
+        self.conv1 = nn.Conv2d(1, 16, 3, padding=1)
+        self.pool1 = nn.MaxPool2d(2, 2)
+        self.conv2 = nn.Conv2d(16, 32, 3, padding=1)
+        self.pool2 = nn.MaxPool2d(2, 2)
+        self.conv3 = nn.Conv2d(32, 64, 3, padding=1)
+        self.pool3 = nn.MaxPool2d(2, 2)
+        self.fc1 = nn.Linear(64 * 16 * 16, 128)
+        self.dropout = nn.Dropout(0.5)
+        self.fc2 = nn.Linear(128, 2)
+
+    def forward(self, x):
+        x = F.relu(self.conv1(x))
+        x = self.pool1(x)
+        x = F.relu(self.conv2(x))
+        x = self.pool2(x)
+        x = F.relu(self.conv3(x))
+        x = self.pool3(x)
+        x = x.view(x.size(0), -1)
+        x = F.relu(self.fc1(x))
+        x = self.dropout(x)
+        return self.fc2(x)
+
+# ===== Model Loading Function =====
+@st.cache_resource
+def load_cached_model():
+    """Load and cache the model"""
+    try:
+        session = get_active_session()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        
+        model = SimplePneumoniaCNN().to(device)
+        stream = session.file.get_stream(f"{MODEL_STAGE}/{MODEL_FILE}")
+        state_dict = torch.load(BytesIO(stream.read()), map_location=device)
+        model.load_state_dict(state_dict)
+        model.eval()
+        
+        return model, device, session
+    except Exception as e:
+        st.error(f"Error loading model: {str(e)}")
+        st.stop()
+
+# ===== Prediction Function =====
+def classify_image(session, model, device, file_path):
+    """Classify X-ray image"""
+    try:
+        stream = session.file.get_stream(f"{STAGE_NAME}/{file_path}")
+        img = Image.open(stream).convert("L")
+        
+        img_resized = img.resize((IMG_SIZE, IMG_SIZE))
+        arr = np.array(img_resized).astype("float32") / 255.0
+        arr = np.expand_dims(arr, axis=0)
+        img_tensor = torch.from_numpy(arr).unsqueeze(0).to(device)
+        
+        with torch.no_grad():
+            outputs = model(img_tensor)
+            probs = torch.softmax(outputs, dim=1)
+            pred_idx = torch.argmax(probs, dim=1).item()
+            confidence = probs[0, pred_idx].item()
+        
+        return {
+            "image": img,
+            "prediction": LABEL_MAP[pred_idx],
+            "confidence": confidence,
+            "normal_prob": probs[0, 0].item(),
+            "pneumonia_prob": probs[0, 1].item()
+        }
+    except FileNotFoundError:
+        st.error(f"File not found: {file_path}")
+        return None
+    except Exception as e:
+        st.error(f"Error: {str(e)}")
+        return None
+
+# ===== Main Application =====
+def main():
+    model, device, session = load_cached_model()
+    
+    # Header
+    st.markdown("<h1>Pneumonia Classifier</h1>", unsafe_allow_html=True)
+    st.markdown('<div class="subtitle">X-ray classification using deep learning</div>', unsafe_allow_html=True)
+    
+    # Input
+    st.markdown("<h2>Input</h2>", unsafe_allow_html=True)
+    file_path = st.text_input(
+        "File path:",
+        placeholder="example.jpeg",
+        label_visibility="collapsed"
+    )
+    
+    # Classify button
+    if st.button("Classify", use_container_width=True):
+        if file_path:
+            with st.spinner("Analyzing..."):
+                result = classify_image(session, model, device, file_path)
+            
+            if result:
+                st.session_state.result = result
+        else:
+            st.warning("Enter a file path")
+    
+    # Results
+    if "result" in st.session_state:
+        result = st.session_state.result
+        
+        st.markdown("<h2>Result</h2>", unsafe_allow_html=True)
+        
+        col1, col2 = st.columns([1, 1], gap="medium")
+        
+        with col1:
+            st.image(result["image"], caption="X-Ray", use_container_width=True)
+        
+        with col2:
+            pred = result["prediction"]
+            conf = result["confidence"] * 100
+            
+            st.markdown(f'<div class="prediction-text">Prediction: <b>{pred}</b></div>', 
+                       unsafe_allow_html=True)
+            st.markdown(f'<div class="prediction-text">Confidence: <b>{conf:.2f}%</b></div>', 
+                       unsafe_allow_html=True)
+            
+            st.divider()
+            
+            st.metric("Normal", f"{result['normal_prob']*100:.2f}%")
+            st.metric("Pneumonia", f"{result['pneumonia_prob']*100:.2f}%")
+
+if __name__ == "__main__":
+    main()
